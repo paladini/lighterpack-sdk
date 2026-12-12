@@ -63,7 +63,10 @@ Every method is async and throws a typed error (see [Errors](#errors)) on failur
 | `setOptionalFields(listId, fields)` | Toggle optional columns: `images`, `price`, `worn`, `consumable`, `listDescription`, `packWeight`. |
 | `copy(listId, newName?)` | Duplicate a list (categories copied, items shared with the original). |
 | `delete(listId)` | Delete a list. Throws if it's the only one. |
-| `generateShareLink(listId)` | Mint a public read-only share link, returns the URL. |
+| `generateShareLink(listId)` | Public read-only share link (`<baseUrl>/r/<code>`). Reuses the list's existing link if it has one. |
+| `exportCsv(listId)` | Export a list as CSV, byte-compatible with lighterpack.com's own "Export to CSV". |
+| `importCsv(csv, { name?, description? })` | Create a new list from LighterPack-format CSV (the format lighterpack.com exports/imports). Keeps url/price/worn/consumable too. |
+| `importShared(shareUrlOrId, { name? })` | Copy someone's publicly shared list (`lighterpack.com/r/<code>`) into your library. |
 
 ### `lp.categories`
 
@@ -111,7 +114,31 @@ const lp = new LighterPackClient({ username: 'newuser', password: 'hunter22' });
 
 ## Authentication
 
-LighterPack has no API-key system — `signIn` accepts your regular account username/password, same as the website. The client caches the resulting session cookie in memory for its lifetime; there's no persistent token to revoke individually, so if you need to cut off access, change the account password.
+LighterPack has no API-key system. Authenticate with either:
+
+- **`username` + `password`** — your regular account credentials, same as the website.
+- **`sessionToken`** — the value of an existing `lp` session cookie (e.g. from a browser where you're signed in, or `lp.getSessionToken()` from a previous run). No password needs to be stored.
+
+```ts
+const lp = new LighterPackClient({ sessionToken: process.env.LIGHTERPACK_SESSION_TOKEN });
+// or both: the token is used first, the password only if the token stops working
+const lp2 = new LighterPackClient({ username, password, sessionToken: savedToken });
+```
+
+**Why this matters:** LighterPack keeps **one session per account** — a password sign-in logs out every other session, including your browser. The client therefore signs in with the password only when it must (first use without a token, or after the server rejected the session) and refreshes through the existing session otherwise. If the session gets replaced (say you log in on lighterpack.com mid-run), a client with a password re-authenticates once and retries transparently; a token-only client throws `SessionExpiredError`. Call `lp.signOut()` to end the session server-side.
+
+### Network behaviour
+
+Every request carries a `User-Agent` (override with `userAgent`), times out after `timeoutMs` (default 30 s), and retries transient failures with exponential backoff (`maxRetries`, default 2; `Retry-After` honoured). Reads retry on network errors, 429 and 502–504; saves only retry on 429/503, where the server provably didn't apply them — never risking a double write.
+
+### Reading public lists without an account
+
+```ts
+const shared = await LighterPackClient.fetchSharedList('https://lighterpack.com/r/abc123');
+console.log(shared.rows); // [{ name, category, description, qty, weight, unit, url, price, worn, consumable }]
+```
+
+One request per call, for lists a user picked. LighterPack's [terms](https://lighterpack.com/terms) forbid hammering the site or bulk-scraping lists that aren't yours — please keep it that way.
 
 ## Self-hosted instances
 
@@ -127,11 +154,12 @@ All methods throw one of these (all exported):
 
 | Error | When |
 |---|---|
-| `LighterPackAuthError` | Bad credentials, or the session was rejected. |
+| `LighterPackAuthError` | Bad credentials, or no credentials at all. |
+| `SessionExpiredError` | (subclass of `LighterPackAuthError`) The session was replaced or expired and the client couldn't re-authenticate (token-only client). |
 | `ValidationError` | Bad input caught before any network call (invalid unit, star out of 0-3, malformed hex color, business-rule guard). |
 | `NotFoundError` | Unknown list/category/item id. |
 | `SyncConflictError` | The library changed elsewhere while saving, even after one automatic retry. |
-| `ApiError` | Any other unexpected HTTP failure — has `.status` and `.body`. |
+| `ApiError` | Any other HTTP failure — has `.status` (`0` for network errors/timeouts) and `.body`. |
 
 ## Architecture
 

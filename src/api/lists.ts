@@ -1,4 +1,8 @@
+import { listToCsv, parseCsv, parseShareId, type CsvRow } from '../csv.js';
+import type { LighterPackHttpClient } from '../http-client.js';
 import {
+  addCategory,
+  addItemToCategory,
   copyList,
   createList,
   deleteList,
@@ -9,8 +13,9 @@ import {
   setListOptionalFields,
 } from '../mutations.js';
 import type { SyncEngine } from '../sync-engine.js';
-import type { ListOptionalFields } from '../types.js';
+import type { Library, List, ListOptionalFields } from '../types.js';
 import { formatListDetail, formatListSummary, type ListDetailView, type ListSummaryView } from '../views.js';
+import { weightToMg } from '../weight.js';
 
 export interface CreateListInput {
   name?: string;
@@ -18,8 +23,17 @@ export interface CreateListInput {
   optionalFields?: Partial<ListOptionalFields>;
 }
 
+export interface ImportCsvOptions {
+  /** Name for the new list. @default 'Imported list' */
+  name?: string;
+  description?: string;
+}
+
 export class ListsApi {
-  constructor(private readonly engine: SyncEngine) {}
+  constructor(
+    private readonly engine: SyncEngine,
+    private readonly http: Pick<LighterPackHttpClient, 'baseUrl' | 'fetchSharedListCsv'>,
+  ) {}
 
   /** Creates a new, empty packing list. */
   create(input: CreateListInput = {}): Promise<ListSummaryView> {
@@ -61,10 +75,77 @@ export class ListsApi {
     await this.engine.mutate((lib) => deleteList(lib, listId));
   }
 
-  /** Mints a public, read-only share link (`https://lighterpack.com/r/<code>`) and attaches it to the list. */
+  /**
+   * Returns the list's public, read-only share link (`<baseUrl>/r/<code>`), minting
+   * one only if the list doesn't have one yet — so links already handed out keep working.
+   */
   async generateShareLink(listId: number): Promise<string> {
+    const existing = await this.engine.read((lib) => getList(lib, listId).externalId);
+    if (existing) return this.shareUrl(existing);
     const slug = await this.engine.mintShareSlug();
     await this.engine.mutate((lib) => setListExternalId(lib, listId, slug));
-    return `https://lighterpack.com/r/${slug}`;
+    return this.shareUrl(slug);
   }
+
+  /** Exports one list as CSV, byte-compatible with lighterpack.com's own "Export to CSV". */
+  exportCsv(listId: number): Promise<string> {
+    return this.engine.read((lib) => listToCsv(lib, getList(lib, listId)));
+  }
+
+  /**
+   * Creates a new list from LighterPack-format CSV (the format lighterpack.com
+   * exports and imports) in a single save. Categories keep first-seen order.
+   */
+  async importCsv(csv: string, options: ImportCsvOptions = {}): Promise<ListDetailView> {
+    const rows = parseCsv(csv);
+    return this.engine.mutate((lib) => formatListDetail(lib, importRows(lib, rows, options)));
+  }
+
+  /**
+   * Copies a publicly shared list (a `/r/<code>` link or bare code) into your
+   * library as a new, independent list. Makes exactly one unauthenticated request
+   * for that list's public CSV — meant for lists the user chose, not bulk scraping
+   * (which LighterPack's terms forbid).
+   */
+  async importShared(idOrUrl: string, options: ImportCsvOptions = {}): Promise<ListDetailView> {
+    const id = parseShareId(idOrUrl);
+    const csv = await this.http.fetchSharedListCsv(id);
+    return this.importCsv(csv, { name: options.name ?? `Imported ${id}`, description: options.description });
+  }
+
+  private shareUrl(slug: string): string {
+    return `${this.http.baseUrl}/r/${slug}`;
+  }
+}
+
+function importRows(lib: Library, rows: CsvRow[], options: ImportCsvOptions): List {
+  const list = createList(lib, {
+    name: options.name ?? 'Imported list',
+    description: options.description,
+    optionalFields: {
+      price: rows.some((r) => r.price > 0),
+      worn: rows.some((r) => r.worn),
+      consumable: rows.some((r) => r.consumable),
+    },
+  });
+  const categoryIds = new Map<string, number>();
+  for (const row of rows) {
+    let categoryId = categoryIds.get(row.category);
+    if (categoryId === undefined) {
+      categoryId = addCategory(lib, list.id, { name: row.category }).id;
+      categoryIds.set(row.category, categoryId);
+    }
+    addItemToCategory(lib, categoryId, {
+      name: row.name,
+      description: row.description,
+      weightMg: weightToMg(row.weight, row.unit),
+      authorUnit: row.unit,
+      price: row.price,
+      url: row.url,
+      qty: row.qty,
+      worn: row.worn,
+      consumable: row.consumable,
+    });
+  }
+  return list;
 }

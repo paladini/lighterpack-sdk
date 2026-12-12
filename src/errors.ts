@@ -5,6 +5,19 @@ export class LighterPackAuthError extends Error {
   }
 }
 
+/**
+ * The session cookie was rejected. LighterPack keeps ONE session per account:
+ * signing in anywhere else (e.g. on the website) invalidates every other one.
+ * The client re-authenticates automatically when it has a password; this only
+ * surfaces when it can't (session-token-only clients) or re-auth also fails.
+ */
+export class SessionExpiredError extends LighterPackAuthError {
+  constructor(message = 'LighterPack session expired or was replaced by a newer sign-in. Sign in again.') {
+    super(message);
+    this.name = 'SessionExpiredError';
+  }
+}
+
 export class SyncConflictError extends Error {
   constructor(message = 'LighterPack library changed elsewhere while saving; retry the operation.') {
     super(message);
